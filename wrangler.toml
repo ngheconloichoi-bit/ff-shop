@@ -1,0 +1,35 @@
+name = "ff-shop"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Create D1 database: wrangler d1 create ff-shop-db
+# Apply schema:       wrangler d1 execute ff-shop-db --remote --file=schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "ff-shop-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Non-secret public defaults (override in dashboard or admin Settings tab)
+[vars]
+SHOP_NAME = "FF Zone Shop"
+SUPPORT_ZALO = ""
+SUPPORT_FACEBOOK = ""
+SUPPORT_TELEGRAM = ""
+TURNSTILE_SITE_KEY = ""
+
+# Required secrets (set via `wrangler secret put <NAME>`):
+# - CRED_ENC_KEY          (>= 32 random chars for AES-256-GCM account credentials encryption)
+# - SEPAY_WEBHOOK_SECRET  (API Key configured in SePay webhook Authorization: Apikey <secret>)
+# - SEPAY_BANK_CODE       (e.g. MBBank, VCB, ACB, Techcombank)
+# - SEPAY_ACCOUNT_NUMBER  (receiving bank account number)
+# - SEPAY_ACCOUNT_NAME    (bank account holder display name)
+# - ADMIN_EMAIL           (bootstrap first admin; auto-disabled once any admin exists)
+# - ADMIN_PASSWORD        (>= 8 chars; remove or rotate after first admin is created)
+#
+# Optional secrets:
+# - TELEGRAM_BOT_TOKEN    (Telegram bot token for Dodo alerts)
+# - TELEGRAM_CHAT_ID      (Dodo Telegram chat/group ID)
+# - TURNSTILE_SECRET_KEY  (Cloudflare Turnstile secret; leave unset to skip captcha)
