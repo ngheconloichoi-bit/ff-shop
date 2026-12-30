@@ -24,6 +24,7 @@ const PUBLIC_ACCOUNT_COLUMNS = `
 
 const SORT_MAP = {
   newest: 'created_at DESC',
+  sold_desc: 'sold_at DESC, created_at DESC',
   price_asc: 'price_vnd ASC, created_at DESC',
   price_desc: 'price_vnd DESC, created_at DESC',
   level_desc: 'level DESC, price_vnd DESC',
@@ -677,6 +678,25 @@ export async function toggleCoupon(db, { id, isActive }) {
 
 // --- Atomic Reservation, Orders & Expiration ---
 
+export async function getPublicStockSummary(db, now = Date.now()) {
+  const row = await db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN status = 'available' OR (status = 'reserved' AND reserved_until <= ?) THEN 1 ELSE 0 END) AS available_count,
+         SUM(CASE WHEN status = 'reserved' AND reserved_until > ? THEN 1 ELSE 0 END) AS reserved_count,
+         SUM(CASE WHEN status = 'sold' THEN 1 ELSE 0 END) AS sold_count
+       FROM accounts_stock
+       WHERE status != 'disabled'`
+    )
+    .bind(now, now)
+    .first();
+  return {
+    available_count: Number(row?.available_count || 0),
+    reserved_count: Number(row?.reserved_count || 0),
+    sold_count: Number(row?.sold_count || 0),
+  };
+}
+
 export async function releaseExpiredOrders(db, now = Date.now()) {
   const expiredRes = await db
     .prepare("SELECT id, account_id, coupon_code FROM orders WHERE status = 'pending' AND expires_at <= ? LIMIT 50")
@@ -687,28 +707,35 @@ export async function releaseExpiredOrders(db, now = Date.now()) {
   let released = 0;
 
   for (const ord of expiredOrders) {
-    const upd = await db
-      .prepare("UPDATE orders SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'pending'")
-      .bind(now, ord.id)
-      .run();
-    if ((upd.meta?.changes || 0) !== 1) continue;
-
-    await db
-      .prepare(
-        `UPDATE accounts_stock
-         SET status = 'available', reserved_by_order_id = NULL, reserved_until = 0, updated_at = ?
-         WHERE id = ? AND status = 'reserved' AND reserved_by_order_id = ?`
-      )
-      .bind(now, ord.account_id, ord.id)
-      .run();
-
+    const stmts = [
+      db
+        .prepare("UPDATE orders SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'pending'")
+        .bind(now, ord.id),
+      db
+        .prepare(
+          `UPDATE accounts_stock
+           SET status = 'available', reserved_by_order_id = NULL, reserved_until = 0, updated_at = ?
+           WHERE id = ? AND status = 'reserved' AND reserved_by_order_id = ?
+             AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'expired' AND updated_at = ?)`
+        )
+        .bind(now, ord.account_id, ord.id, ord.id, now),
+    ];
     if (ord.coupon_code) {
-      await db
-        .prepare('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?')
-        .bind(ord.coupon_code)
-        .run();
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE coupons
+             SET used_count = MAX(0, used_count - 1)
+             WHERE code = ?
+               AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'expired' AND updated_at = ?)`
+          )
+          .bind(ord.coupon_code, ord.id, now)
+      );
     }
-    released++;
+    const res = await db.batch(stmts);
+    if ((res[0]?.meta?.changes || 0) === 1) {
+      released++;
+    }
   }
   return released;
 }
@@ -742,12 +769,16 @@ export async function createOrderAtomic(db, { userId, accountId, couponCode = ''
       .prepare(
         `UPDATE coupons
          SET used_count = used_count + 1
-         WHERE id = ? AND is_active = 1 AND (usage_limit = 0 OR used_count < usage_limit)`
+         WHERE id = ?
+           AND is_active = 1
+           AND (starts_at = 0 OR starts_at <= ?)
+           AND (expires_at = 0 OR expires_at >= ?)
+           AND (usage_limit = 0 OR used_count < usage_limit)`
       )
-      .bind(coupon.id)
+      .bind(coupon.id, now, now)
       .run();
     if ((claim.meta?.changes || 0) !== 1) {
-      return { ok: false, status: 400, error: 'coupon_exhausted' };
+      return { ok: false, status: 400, error: 'coupon_unavailable' };
     }
     appliedCoupon = coupon.code;
     discountVnd = check.discountVnd;
@@ -848,28 +879,34 @@ export async function cancelPendingOrder(db, { orderId, userId, now = Date.now()
   if (order.user_id !== userId) return { ok: false, status: 403, error: 'forbidden' };
   if (order.status !== 'pending') return { ok: false, status: 409, error: 'order_not_pending' };
 
-  const upd = await db
-    .prepare("UPDATE orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'pending'")
-    .bind(now, orderId)
-    .run();
-  if ((upd.meta?.changes || 0) !== 1) {
-    return { ok: false, status: 409, error: 'order_not_pending' };
-  }
-
-  await db
-    .prepare(
-      `UPDATE accounts_stock
-       SET status = 'available', reserved_by_order_id = NULL, reserved_until = 0, updated_at = ?
-       WHERE id = ? AND status = 'reserved' AND reserved_by_order_id = ?`
-    )
-    .bind(now, order.account_id, orderId)
-    .run();
-
+  const stmts = [
+    db
+      .prepare("UPDATE orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'pending'")
+      .bind(now, orderId),
+    db
+      .prepare(
+        `UPDATE accounts_stock
+         SET status = 'available', reserved_by_order_id = NULL, reserved_until = 0, updated_at = ?
+         WHERE id = ? AND status = 'reserved' AND reserved_by_order_id = ?
+           AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'cancelled' AND updated_at = ?)`
+      )
+      .bind(now, order.account_id, orderId, orderId, now),
+  ];
   if (order.coupon_code) {
-    await db
-      .prepare('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?')
-      .bind(order.coupon_code)
-      .run();
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE coupons
+           SET used_count = MAX(0, used_count - 1)
+           WHERE code = ?
+             AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'cancelled' AND updated_at = ?)`
+        )
+        .bind(order.coupon_code, orderId, now)
+    );
+  }
+  const res = await db.batch(stmts);
+  if ((res[0]?.meta?.changes || 0) !== 1) {
+    return { ok: false, status: 409, error: 'order_not_pending' };
   }
   return { ok: true };
 }
@@ -1003,40 +1040,45 @@ export async function processSepayPayment(
     };
   }
 
-  const stock = await db
-    .prepare('SELECT id, credentials_enc FROM accounts_stock WHERE id = ?')
-    .bind(order.account_id)
-    .first();
-  if (!stock) {
-    const ins = await recordPaymentRow(db, { ...baseRow, status: 'ignored' });
-    return { ok: true, duplicate: !!ins.duplicate, matched: false, paymentStatus: 'ignored', orderId: order.id };
-  }
-
-  // Atomically claim the reserved account so no two webhooks/orders can deliver it twice
-  const claimStock = await db
-    .prepare(
-      `UPDATE accounts_stock
-       SET status = 'sold', sold_at = ?, reserved_until = 0, updated_at = ?
-       WHERE id = ? AND status = 'reserved' AND reserved_by_order_id = ?`
-    )
-    .bind(now, now, order.account_id, order.id)
-    .run();
-
-  if ((claimStock.meta?.changes || 0) !== 1) {
-    const ins = await recordPaymentRow(db, { ...baseRow, status: 'ignored' });
-    return { ok: true, duplicate: !!ins.duplicate, matched: false, paymentStatus: 'ignored', orderId: order.id };
-  }
-
-  // Commit payment record + order delivery together via D1 batch transaction
+  // Single atomic D1 batch: claim pending order + mark reserved stock sold + record matched payment.
+  // Eliminates race window between webhook delivery, concurrent cancel/expiry, and duplicate transactions.
   try {
-    await db.batch([
+    const batchRes = await db.batch([
+      db
+        .prepare(
+          `UPDATE orders
+           SET status = 'paid',
+               paid_at = ?,
+               delivered_credentials_enc = (
+                 SELECT credentials_enc FROM accounts_stock
+                 WHERE id = orders.account_id AND status = 'reserved' AND reserved_by_order_id = orders.id
+               ),
+               updated_at = ?
+           WHERE id = ?
+             AND status = 'pending'
+             AND EXISTS (
+               SELECT 1 FROM accounts_stock
+               WHERE id = orders.account_id AND status = 'reserved' AND reserved_by_order_id = orders.id
+             )`
+        )
+        .bind(now, now, order.id),
+      db
+        .prepare(
+          `UPDATE accounts_stock
+           SET status = 'sold', sold_at = ?, reserved_until = 0, updated_at = ?
+           WHERE id = ? AND status = 'reserved' AND reserved_by_order_id = ?
+             AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'paid' AND paid_at = ?)`
+        )
+        .bind(now, now, order.account_id, order.id, order.id, now),
       db
         .prepare(
           `INSERT INTO payments (
              id, provider, provider_tx_id, order_id, order_code,
              transfer_amount, transfer_type, transfer_content, bank_gateway,
              account_number, status, raw_payload, created_at
-           ) VALUES (?, 'sepay', ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, ?)`
+           )
+           SELECT ?, 'sepay', ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, ?
+           WHERE EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'paid' AND paid_at = ?)`
         )
         .bind(
           baseRow.id,
@@ -1049,19 +1091,35 @@ export async function processSepayPayment(
           baseRow.bank_gateway,
           baseRow.account_number,
           baseRow.raw_payload,
+          now,
+          order.id,
           now
         ),
-      db
-        .prepare(
-          `UPDATE orders
-           SET status = 'paid', paid_at = ?, delivered_credentials_enc = ?, updated_at = ?
-           WHERE id = ? AND status = 'pending'`
-        )
-        .bind(now, stock.credentials_enc, now, order.id),
     ]);
+
+    if ((batchRes[0]?.meta?.changes || 0) !== 1) {
+      const latest = await db.prepare('SELECT status FROM orders WHERE id = ?').bind(order.id).first();
+      const fallbackStatus = latest?.status === 'paid' ? 'already_paid' : 'ignored';
+      const ins = await recordPaymentRow(db, { ...baseRow, status: fallbackStatus });
+      return {
+        ok: true,
+        duplicate: !!ins.duplicate,
+        matched: false,
+        paymentStatus: fallbackStatus,
+        orderId: order.id,
+      };
+    }
   } catch (err) {
     if (String(err?.message || '').toLowerCase().includes('unique')) {
-      return { ok: true, duplicate: true, matched: false, paymentStatus: 'matched', orderId: order.id };
+      const existing = await db
+        .prepare('SELECT id, order_id, status FROM payments WHERE provider_tx_id = ?')
+        .bind(txId)
+        .first();
+      if (existing) {
+        return { ok: true, duplicate: true, matched: false, paymentStatus: existing.status, orderId: existing.order_id };
+      }
+      const ins = await recordPaymentRow(db, { ...baseRow, status: 'already_paid' });
+      return { ok: true, duplicate: !!ins.duplicate, matched: false, paymentStatus: 'already_paid', orderId: order.id };
     }
     throw err;
   }
@@ -1181,15 +1239,20 @@ export async function reportOrderIssue(db, { orderId, userId, note, now = Date.n
   if (!order) return { ok: false, status: 404, error: 'order_not_found' };
   if (order.user_id !== userId) return { ok: false, status: 403, error: 'forbidden' };
   if (order.status !== 'paid') return { ok: false, status: 409, error: 'order_not_paid' };
+  if (order.issue_status !== 'none') return { ok: false, status: 409, error: 'issue_already_reported' };
 
-  await db
+  const upd = await db
     .prepare(
       `UPDATE orders
        SET issue_status = 'reported', issue_note = ?, issue_reported_at = ?, updated_at = ?
-       WHERE id = ?`
+       WHERE id = ? AND user_id = ? AND status = 'paid' AND issue_status = 'none'`
     )
-    .bind(cleanNote, now, now, order.id)
+    .bind(cleanNote, now, now, order.id, userId)
     .run();
+
+  if ((upd.meta?.changes || 0) !== 1) {
+    return { ok: false, status: 409, error: 'issue_already_reported' };
+  }
 
   return { ok: true, order: { ...order, issue_status: 'reported', issue_note: cleanNote, issue_reported_at: now } };
 }
@@ -1255,26 +1318,54 @@ export async function updateOrderAdmin(db, { orderId, status, issueStatus, admin
 
   const nextNote = adminNote !== undefined ? String(adminNote).trim().slice(0, 1000) : order.admin_note;
 
-  await db
-    .prepare('UPDATE orders SET status = ?, issue_status = ?, admin_note = ?, updated_at = ? WHERE id = ?')
-    .bind(nextStatus, nextIssue, nextNote, now, order.id)
-    .run();
-
   if (nextStatus === 'cancelled' && order.status === 'pending') {
-    await db
-      .prepare(
-        `UPDATE accounts_stock
-         SET status = 'available', reserved_by_order_id = NULL, reserved_until = 0, updated_at = ?
-         WHERE id = ? AND status = 'reserved' AND reserved_by_order_id = ?`
-      )
-      .bind(now, order.account_id, order.id)
-      .run();
+    const stmts = [
+      db
+        .prepare("UPDATE orders SET status = 'cancelled', issue_status = ?, admin_note = ?, updated_at = ? WHERE id = ? AND status = 'pending'")
+        .bind(nextIssue, nextNote, now, order.id),
+      db
+        .prepare(
+          `UPDATE accounts_stock
+           SET status = 'available', reserved_by_order_id = NULL, reserved_until = 0, updated_at = ?
+           WHERE id = ? AND status = 'reserved' AND reserved_by_order_id = ?
+             AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'cancelled' AND updated_at = ?)`
+        )
+        .bind(now, order.account_id, order.id, order.id, now),
+    ];
     if (order.coupon_code) {
-      await db
-        .prepare('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?')
-        .bind(order.coupon_code)
-        .run();
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE coupons
+             SET used_count = MAX(0, used_count - 1)
+             WHERE code = ?
+               AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = 'cancelled' AND updated_at = ?)`
+          )
+          .bind(order.coupon_code, order.id, now)
+      );
     }
+    const res = await db.batch(stmts);
+    if ((res[0]?.meta?.changes || 0) !== 1) {
+      return { ok: false, status: 409, error: 'order_status_changed' };
+    }
+  } else if (nextStatus === 'refunded' && order.status === 'paid') {
+    // Clear delivered credentials on refund; keep stock 'sold' because buyer already saw credentials (admin rotates password manually before relisting).
+    const upd = await db
+      .prepare(
+        `UPDATE orders
+         SET status = 'refunded', delivered_credentials_enc = NULL, issue_status = ?, admin_note = ?, updated_at = ?
+         WHERE id = ? AND status = 'paid'`
+      )
+      .bind(nextIssue, nextNote, now, order.id)
+      .run();
+    if ((upd.meta?.changes || 0) !== 1) {
+      return { ok: false, status: 409, error: 'only_paid_order_can_be_refunded' };
+    }
+  } else {
+    await db
+      .prepare('UPDATE orders SET status = ?, issue_status = ?, admin_note = ?, updated_at = ? WHERE id = ?')
+      .bind(nextStatus, nextIssue, nextNote, now, order.id)
+      .run();
   }
 
   return { ok: true, id: order.id, status: nextStatus, issue_status: nextIssue, admin_note: nextNote };
@@ -1294,11 +1385,17 @@ export async function listRecentPayments(db, limit = 50) {
 
 export async function getRevenueStats(db, now = Date.now()) {
   const startOfDay = now - (now % 86400000);
-  const [totals, today, stock, issues] = await Promise.all([
+  const [totals, refunded, today, stock, issues] = await Promise.all([
     db
       .prepare(
         `SELECT COUNT(*) AS paid_orders, COALESCE(SUM(amount_vnd), 0) AS total_revenue_vnd
          FROM orders WHERE status = 'paid'`
+      )
+      .first(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS refunded_orders, COALESCE(SUM(amount_vnd), 0) AS refunded_vnd
+         FROM orders WHERE status = 'refunded'`
       )
       .first(),
     db
@@ -1325,6 +1422,8 @@ export async function getRevenueStats(db, now = Date.now()) {
   return {
     paid_orders: Number(totals?.paid_orders || 0),
     total_revenue_vnd: Number(totals?.total_revenue_vnd || 0),
+    refunded_orders: Number(refunded?.refunded_orders || 0),
+    refunded_vnd: Number(refunded?.refunded_vnd || 0),
     today_orders: Number(today?.today_orders || 0),
     today_revenue_vnd: Number(today?.today_revenue_vnd || 0),
     available_stock: Number(stock?.available_count || 0),

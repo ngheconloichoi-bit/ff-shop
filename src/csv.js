@@ -133,13 +133,16 @@ function parseDelimitedRows(text, delimiter) {
     }
   }
 
+  if (inQuotes) {
+    return { rows, unterminatedQuoteLine: rowStartLine };
+  }
   if (field !== '' || row.length > 0) {
     row.push(field.trim());
     if (row.some((cell) => cell !== '')) {
       rows.push({ line: rowStartLine, cells: row });
     }
   }
-  return rows;
+  return { rows, unterminatedQuoteLine: null };
 }
 
 function normalizeHeaderKey(raw) {
@@ -168,8 +171,11 @@ export function parseAccountsCsv(rawText, { defaultPriceVnd = 0, defaultTitle = 
   const cleaned = stripBom(rawText.trim());
   const firstLine = cleaned.split(/\r?\n/, 1)[0] || '';
   const delimiter = detectDelimiter(firstLine);
-  const parsed = parseDelimitedRows(cleaned, delimiter);
+  const { rows: parsed, unterminatedQuoteLine } = parseDelimitedRows(cleaned, delimiter);
 
+  if (unterminatedQuoteLine !== null) {
+    return { rows: [], parseErrors: [{ line: unterminatedQuoteLine, reason: 'Unterminated quoted field in CSV' }] };
+  }
   if (parsed.length === 0) {
     return { rows: [], parseErrors: [{ line: 1, reason: 'No rows found' }] };
   }
@@ -194,6 +200,9 @@ export function parseAccountsCsv(rawText, { defaultPriceVnd = 0, defaultTitle = 
     try {
       let rec = {};
       if (hasHeader) {
+        if (cells.length > headerKeys.length && cells.slice(headerKeys.length).some((c) => c !== '')) {
+          throw new Error(`Extra columns beyond header (${cells.length} > ${headerKeys.length})`);
+        }
         for (let i = 0; i < headerKeys.length; i++) {
           const key = headerKeys[i];
           if (key) rec[key] = cells[i] ?? '';

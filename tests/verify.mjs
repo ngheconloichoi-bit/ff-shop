@@ -50,7 +50,7 @@ async function createMockD1() {
         const rows = stmt.all(...bound).map((r) => ({ ...r }));
         return { success: true, results: rows };
       },
-      async run() {
+      _runSync() {
         const stmt = sqlite.prepare(sql);
         const info = stmt.run(...bound);
         return {
@@ -60,6 +60,9 @@ async function createMockD1() {
             last_row_id: Number(info.lastInsertRowid || 0),
           },
         };
+      },
+      async run() {
+        return this._runSync();
       },
     };
   }
@@ -73,7 +76,7 @@ async function createMockD1() {
       try {
         const out = [];
         for (const st of statements) {
-          out.push(await st.run());
+          out.push(st._runSync());
         }
         sqlite.exec('COMMIT');
         return out;
@@ -365,10 +368,12 @@ await test('4. RBAC + external image_url create/edit validation (R2 upload remov
   assert.equal(created2.status, 201);
   acc2 = created2.data.account;
 
-  // CTV blocked from admin endpoints & admin's account
+  // CTV blocked from ALL admin endpoints & admin's account
   assert.equal((await call('/api/admin/stats', { cookie: ctvAuth.cookie })).status, 403);
   assert.equal((await call('/api/admin/orders', { cookie: ctvAuth.cookie })).status, 403);
+  assert.equal((await call('/api/admin/payments', { cookie: ctvAuth.cookie })).status, 403);
   assert.equal((await call('/api/admin/coupons', { cookie: ctvAuth.cookie })).status, 403);
+  assert.equal((await call('/api/admin/settings', { cookie: ctvAuth.cookie })).status, 403);
   assert.equal((await call(`/api/manage/accounts/${acc2.id}`, { cookie: ctvAuth.cookie })).status, 403);
 });
 
@@ -391,15 +396,28 @@ await test('5. Public catalog (no login) never leaks credentials + SQLi safe sea
 
   const guestBuy = await call('/api/orders', { method: 'POST', json: { account_id: acc1.id } });
   assert.equal(guestBuy.status, 401);
+
+  // Public /api/config must NEVER leak secrets and /api/stats/public returns exact counts
+  const cfg = await call('/api/config');
+  assert.equal(cfg.status, 200);
+  const cfgRaw = JSON.stringify(cfg.data);
+  assert.ok(!cfgRaw.includes(env.CRED_ENC_KEY));
+  assert.ok(!cfgRaw.includes(env.SEPAY_WEBHOOK_SECRET));
+  assert.ok(!cfgRaw.includes(env.ADMIN_PASSWORD));
+  assert.ok(!cfgRaw.includes(env.TELEGRAM_BOT_TOKEN));
+  const pubStats = await call('/api/stats/public');
+  assert.equal(pubStats.status, 200);
+  assert.ok(pubStats.data.available_count >= 2);
 });
 
-await test('6. CSV bulk import with image_url column handles valid + invalid rows cleanly', async () => {
+await test('6. CSV bulk import with image_url rejects bad URLs, extra columns & unterminated quotes', async () => {
   const csv = [
     'username,password,recovery,login_type,price_vnd,title,image_url,rank_name,level,skin_count,gun_skins',
     'csv_u1,csv_p1,csv_r1@mail.com,Google,80000,Acc CSV Google 1,https://i.imgur.com/csv1.png,Kim Cuong,55,60,SCAR Titan',
     'csv_bad_login,pass2,,TikTok,90000,Bad Login,https://i.imgur.com/csv2.png,Bac,10,5,None',
     'csv_bad_url,pass3,,VK,90000,Bad Image URL,javascript:alert(1),Bac,10,5,None',
     'csv_private_url,pass4,,VK,90000,Private Host URL,https://192.168.1.1/a.png,Bac,10,5,None',
+    'csv_extra,pass5,,VK,90000,Extra Col,https://i.imgur.com/csv5.png,Bac,10,5,None,UNEXPECTED_EXTRA',
     'csv_u2,csv_p2,,VK,120000,Acc CSV VK 2,https://i.imgur.com/csv3.webp,Huyen Thoai,70,95,M1887',
   ].join('\n');
 
@@ -411,7 +429,19 @@ await test('6. CSV bulk import with image_url column handles valid + invalid row
   });
   assert.equal(imp.status, 200);
   assert.equal(imp.data.insertedCount, 2);
-  assert.equal(imp.data.errors.length, 3);
+  assert.equal(imp.data.errors.length, 4);
+
+  // Unterminated quoted field must fail cleanly instead of shifting credentials
+  const brokenQuote = 'username,password,login_type,price_vnd,title,image_url\n"u_broken,pass,Garena,90000,Broken,https://i.imgur.com/b.jpg';
+  const impBad = await call('/api/manage/accounts/import-csv', {
+    method: 'POST',
+    cookie: ctvAuth.cookie,
+    csrf: ctvAuth.csrf,
+    json: { csv: brokenQuote },
+  });
+  assert.equal(impBad.status, 200);
+  assert.equal(impBad.data.insertedCount, 0);
+  assert.ok(impBad.data.errors.some((e) => e.reason.includes('Unterminated quoted')));
 });
 
 let paidOrder;
@@ -486,21 +516,81 @@ await test('8. SePay webhook: auth check, tampered amount rejection, auto-delive
   assert.equal(tampered.data.paymentStatus, 'amount_mismatch');
   assert.equal((await call(`/api/orders/${paidOrder.id}`, { cookie: paidOrder._buyerAuth.cookie })).data.order.credentials, null);
 
-  const prevTgCount = telegramCalls.length;
-  const goodPay = await call('/api/webhooks/sepay', {
+  // Reject NaN / negative / zero / fractional / unsafe-integer / oversized transferAmount at parser boundary (400)
+  for (const badAmt of ['NaN', -50000, 0, 12.5, 1e30, Number.MAX_SAFE_INTEGER + 1, 500_000_001]) {
+    const badRes = await call('/api/webhooks/sepay', {
+      method: 'POST',
+      headers: { Authorization: `Apikey ${env.SEPAY_WEBHOOK_SECRET}` },
+      json: {
+        id: `bad-${badAmt}`,
+        transferType: 'in',
+        transferAmount: badAmt,
+        accountNumber: env.SEPAY_ACCOUNT_NUMBER,
+        content: paidOrder.order_code,
+      },
+    });
+    assert.equal(badRes.status, 400, `Expected 400 for transferAmount=${badAmt}`);
+  }
+
+  // Missing or mismatched accountNumber must reject (400) when SEPAY_ACCOUNT_NUMBER is configured
+  const missingAcc = await call('/api/webhooks/sepay', {
     method: 'POST',
     headers: { Authorization: `Apikey ${env.SEPAY_WEBHOOK_SECRET}` },
     json: {
-      id: 1003,
+      id: 'missing-acc-1',
       transferType: 'in',
       transferAmount: paidOrder.amount_vnd,
-      gateway: 'MBBank',
-      accountNumber: env.SEPAY_ACCOUNT_NUMBER,
-      content: `SEVQR${paidOrder.order_code}GD123`,
+      content: `CK ${paidOrder.order_code}`,
     },
   });
-  assert.equal(goodPay.status, 200);
-  assert.equal(goodPay.data.matched, true);
+  assert.equal(missingAcc.status, 400);
+  assert.equal(missingAcc.data.error, 'missing_account_number');
+
+  const wrongAcc = await call('/api/webhooks/sepay', {
+    method: 'POST',
+    headers: { Authorization: `Apikey ${env.SEPAY_WEBHOOK_SECRET}` },
+    json: {
+      id: 'wrong-acc-1',
+      transferType: 'in',
+      transferAmount: paidOrder.amount_vnd,
+      accountNumber: '9999999999',
+      content: `CK ${paidOrder.order_code}`,
+    },
+  });
+  assert.equal(wrongAcc.status, 400);
+  assert.equal(wrongAcc.data.error, 'account_number_mismatch');
+
+  // Two distinct tx IDs racing to pay the same order: ONLY ONE may match (atomic batch + partial unique index)
+  const prevTgCount = telegramCalls.length;
+  const [payA, payB] = await Promise.all([
+    call('/api/webhooks/sepay', {
+      method: 'POST',
+      headers: { Authorization: `Apikey ${env.SEPAY_WEBHOOK_SECRET}` },
+      json: {
+        id: 1003,
+        transferType: 'in',
+        transferAmount: paidOrder.amount_vnd,
+        gateway: 'MBBank',
+        accountNumber: env.SEPAY_ACCOUNT_NUMBER,
+        content: `SEVQR${paidOrder.order_code}GD123`,
+      },
+    }),
+    call('/api/webhooks/sepay', {
+      method: 'POST',
+      headers: { Authorization: `Apikey ${env.SEPAY_WEBHOOK_SECRET}` },
+      json: {
+        id: 1004,
+        transferType: 'in',
+        transferAmount: paidOrder.amount_vnd,
+        gateway: 'MBBank',
+        accountNumber: env.SEPAY_ACCOUNT_NUMBER,
+        content: `SEVQR${paidOrder.order_code}GD124`,
+      },
+    }),
+  ]);
+  assert.equal(payA.status, 200);
+  assert.equal(payB.status, 200);
+  assert.equal([payA.data.matched, payB.data.matched].filter(Boolean).length, 1);
   assert.equal(telegramCalls.length, prevTgCount + 1);
   assert.ok(telegramCalls[telegramCalls.length - 1].body.text.includes(paidOrder.order_code));
 
@@ -559,9 +649,37 @@ await test('9. 10-minute reservation expiration automatically releases stock', a
     json: { account_id: acc2.id },
   });
   assert.equal(retry.status, 201);
+  const raceOrder = retry.data.order;
+
+  // Race: concurrent cancel vs SePay webhook must leave consistent state (never sold without delivered credentials)
+  const [cancelR, payR] = await Promise.all([
+    call(`/api/orders/${raceOrder.id}/cancel`, { method: 'POST', cookie: buyer1.cookie, csrf: buyer1.csrf }),
+    call('/api/webhooks/sepay', {
+      method: 'POST',
+      headers: { Authorization: `Apikey ${env.SEPAY_WEBHOOK_SECRET}` },
+      json: {
+        id: 2099,
+        transferType: 'in',
+        transferAmount: raceOrder.amount_vnd,
+        accountNumber: env.SEPAY_ACCOUNT_NUMBER,
+        content: `CK ${raceOrder.order_code}`,
+      },
+    }),
+  ]);
+  const finalOrd = await call(`/api/orders/${raceOrder.id}`, { cookie: buyer1.cookie });
+  const finalAcc = await call(`/api/accounts/${acc2.id}`);
+  if (finalOrd.data.order.status === 'paid') {
+    assert.equal(finalAcc.data.account.status, 'sold');
+    assert.ok(finalOrd.data.order.credentials?.password);
+  } else {
+    assert.equal(finalOrd.data.order.status, 'cancelled');
+    assert.equal(finalAcc.data.account.status, 'available');
+    assert.equal(finalOrd.data.order.credentials, null);
+  }
+  assert.ok(cancelR.status === 200 || payR.data.matched === true);
 });
 
-await test('10. Issue report -> Telegram alert, Admin refund, CSP/XSS escaping & rate limiting', async () => {
+await test('10. Issue overwrite guard, refund credential revoke + stats, CSP/XSS/tier boundaries & rate limit', async () => {
   const prevTg = telegramCalls.length;
   const rep = await call(`/api/orders/${paidOrder.id}/issue`, {
     method: 'POST',
@@ -573,6 +691,17 @@ await test('10. Issue report -> Telegram alert, Admin refund, CSP/XSS escaping &
   assert.equal(rep.data.order.issue_status, 'reported');
   assert.equal(telegramCalls.length, prevTg + 1);
 
+  // Repeated issue report must return 409 and NOT overwrite original note
+  const repDup = await call(`/api/orders/${paidOrder.id}/issue`, {
+    method: 'POST',
+    cookie: paidOrder._buyerAuth.cookie,
+    csrf: paidOrder._buyerAuth.csrf,
+    json: { note: 'Ghi de bao loi cu' },
+  });
+  assert.equal(repDup.status, 409);
+  const checkNote = await call(`/api/orders/${paidOrder.id}`, { cookie: paidOrder._buyerAuth.cookie });
+  assert.equal(checkNote.data.order.issue_note, 'Sai mat khau khi dang nhap Garena');
+
   const refund = await call(`/api/admin/orders/${paidOrder.id}`, {
     method: 'PATCH',
     cookie: adminAuth.cookie,
@@ -581,6 +710,21 @@ await test('10. Issue report -> Telegram alert, Admin refund, CSP/XSS escaping &
   });
   assert.equal(refund.status, 200);
   assert.equal(refund.data.status, 'refunded');
+
+  // Refund must revoke buyer credentials and show up in admin refund stats
+  const afterRefund = await call(`/api/orders/${paidOrder.id}`, { cookie: paidOrder._buyerAuth.cookie });
+  assert.equal(afterRefund.data.order.credentials, null);
+  const adminStats = await call('/api/admin/stats', { cookie: adminAuth.cookie });
+  assert.equal(adminStats.status, 200);
+  assert.equal(adminStats.data.stats.refunded_orders, 1);
+  assert.equal(adminStats.data.stats.refunded_vnd, paidOrder.amount_vnd);
+
+  // Verify non-overlapping price tier bounds & honest recent-sales heading in served UI
+  const uiCheck = await call('/');
+  assert.ok(uiCheck.data.includes("'99999'"));
+  assert.ok(uiCheck.data.includes("'299999'"));
+  assert.ok(uiCheck.data.includes("'499999'"));
+  assert.ok(uiCheck.data.includes('GIAO DỊCH MỚI NHẤT'));
 
   const badUrl = await call('/api/admin/settings', {
     method: 'PUT',

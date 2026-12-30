@@ -121,6 +121,9 @@ CREATE TABLE IF NOT EXISTS payments (
 
 CREATE INDEX IF NOT EXISTS idx_payments_order_id ON payments(order_id);
 CREATE INDEX IF NOT EXISTS idx_payments_created_at ON payments(created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_matched_order
+  ON payments(order_id)
+  WHERE status = 'matched' AND order_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS rate_limits (
   bucket_key TEXT PRIMARY KEY,

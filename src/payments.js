@@ -33,8 +33,19 @@ export function parseSepayWebhookPayload(body) {
     return { ok: false, error: 'missing_transaction_id' };
   }
 
-  const transferAmount = Number(body.transferAmount ?? body.amount ?? 0);
+  const rawAmount = body.transferAmount ?? body.amount;
+  const transferAmount = Number(rawAmount);
+  if (
+    !Number.isSafeInteger(transferAmount) ||
+    transferAmount <= 0 ||
+    transferAmount > 500_000_000
+  ) {
+    return { ok: false, error: 'invalid_transfer_amount' };
+  }
   const transferType = String(body.transferType || 'in').trim().toLowerCase();
+  if (transferType !== 'in' && transferType !== 'out') {
+    return { ok: false, error: 'invalid_transfer_type' };
+  }
   const transferContent = String(body.content ?? body.description ?? '').trim();
   const bankGateway = String(body.gateway ?? body.bank ?? '').trim();
   const accountNumber = String(body.accountNumber ?? body.account_number ?? '').trim();

@@ -32,6 +32,7 @@ import {
   getCouponByCode,
   getOrderDetail,
   getPublicAccountByIdOrCode,
+  getPublicStockSummary,
   getRevenueStats,
   getSessionWithUser,
   getSettings,
@@ -174,7 +175,7 @@ function requireAuth(session, request, { requireCsrf = true, roles = null } = {}
 
 function requireCredKey(env) {
   const key = env?.CRED_ENC_KEY;
-  if (typeof key !== 'string' || key.length < 16) {
+  if (typeof key !== 'string' || key.length < 32) {
     throw { status: 500, error: 'cred_enc_key_not_configured' };
   }
   return key;
@@ -215,10 +216,18 @@ export async function handleApiRequest(request, env, ctx) {
       const settings = await getSettings(db, env);
       const qr = buildVietQrInfo({ amount_vnd: 0, order_code: '' }, env);
       return jsonResponse({
-        ...settings,
+        shop_name: settings.shop_name,
+        support_zalo: settings.support_zalo,
+        support_facebook: settings.support_facebook,
+        support_telegram: settings.support_telegram,
+        announcement: settings.announcement,
         turnstile_site_key: env.TURNSTILE_SITE_KEY || '',
         payment_configured: qr.configured,
       });
+    }
+
+    if (path === '/api/stats/public' && method === 'GET') {
+      return jsonResponse(await getPublicStockSummary(db, now));
     }
 
     // --- Public Accounts Catalog (no login required, ZERO credentials exposed) ---
@@ -258,10 +267,15 @@ export async function handleApiRequest(request, env, ctx) {
         return jsonResponse({ success: false, error: parsed.error }, 400);
       }
 
-      // Optional strict bank account check when configured in env
+      // Strict bank account check when SEPAY_ACCOUNT_NUMBER is configured (fail closed on missing or mismatch)
       const expectedAcc = String(env.SEPAY_ACCOUNT_NUMBER || '').trim();
-      if (expectedAcc && parsed.data.accountNumber && parsed.data.accountNumber !== expectedAcc) {
-        return jsonResponse({ success: true, matched: false, paymentStatus: 'ignored_account_mismatch' });
+      if (expectedAcc) {
+        if (!parsed.data.accountNumber) {
+          return jsonResponse({ success: false, matched: false, error: 'missing_account_number' }, 400);
+        }
+        if (parsed.data.accountNumber !== expectedAcc) {
+          return jsonResponse({ success: false, matched: false, error: 'account_number_mismatch' }, 400);
+        }
       }
 
       const result = await processSepayPayment(db, {

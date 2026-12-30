@@ -143,8 +143,8 @@ export async function verifyPassword(password, storedHash) {
 // --- AES-256-GCM encryption for account credentials ---
 
 async function deriveAesKey(masterSecret, usages) {
-  if (typeof masterSecret !== 'string' || masterSecret.length < 16) {
-    throw new Error('CRED_ENC_KEY secret must be at least 16 characters');
+  if (typeof masterSecret !== 'string' || masterSecret.length < 32) {
+    throw new Error('CRED_ENC_KEY secret must be at least 32 characters');
   }
   const rawKey = await sha256Bytes(`ffshop:aes256:v1:${masterSecret}`);
   return crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, usages);
@@ -236,6 +236,10 @@ export function verifyCsrf(request, session) {
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     return { ok: true };
   }
+  const secFetchSite = (request.headers.get('Sec-Fetch-Site') || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return { ok: false, reason: 'cross_site_blocked' };
+  }
   const origin = request.headers.get('Origin');
   if (origin) {
     try {
@@ -315,7 +319,10 @@ export async function verifyTurnstile(token, remoteIp, env, fetchImpl = fetch) {
 // --- D1-backed Rate Limiter ---
 
 export async function checkRateLimit(db, { scope, key, limit, windowSec, now = Date.now() }) {
-  const windowMs = windowSec * 1000;
+  if (!scope || !key || !Number.isInteger(limit) || limit < 1 || !Number.isFinite(windowSec) || windowSec < 1) {
+    throw new Error('Invalid rate limit parameters');
+  }
+  const windowMs = Math.floor(windowSec * 1000);
   const windowStart = Math.floor(now / windowMs) * windowMs;
   const resetAt = windowStart + windowMs;
   const bucketKey = `${scope}:${key}:${windowStart}`;

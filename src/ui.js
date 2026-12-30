@@ -253,9 +253,9 @@ const CLIENT_SCRIPT = String.raw`(function () {
       state.activePriceTier = tier;
       el('fMin').value = '';
       el('fMax').value = '';
-      if (tier === 'under100') { el('fMax').value = '100000'; }
-      else if (tier === '100_300') { el('fMin').value = '100000'; el('fMax').value = '300000'; }
-      else if (tier === '300_500') { el('fMin').value = '300000'; el('fMax').value = '500000'; }
+      if (tier === 'under100') { el('fMax').value = '99999'; }
+      else if (tier === '100_300') { el('fMin').value = '100000'; el('fMax').value = '299999'; }
+      else if (tier === '300_500') { el('fMin').value = '300000'; el('fMax').value = '499999'; }
       else if (tier === 'over500') { el('fMin').value = '500000'; }
     }
     syncTierHighlight();
@@ -342,35 +342,31 @@ const CLIENT_SCRIPT = String.raw`(function () {
 
   async function loadShopMetaAndFlash() {
     try {
-      var data = await api('/api/accounts?include_sold=1&sort=newest&page_size=60');
-      var all = data.items || [];
-      var availCount = 0;
-      var soldList = [];
-      var flashDeals = [];
-      all.forEach(function (a) {
-        if (a.status === 'sold') soldList.push(a);
-        else availCount++;
-        if (a.status === 'available' && a.original_price_vnd && a.original_price_vnd > a.price_vnd) {
-          flashDeals.push(a);
-        }
-      });
-      if (el('metaAvail')) el('metaAvail').textContent = String(availCount);
-      if (el('metaSold')) el('metaSold').textContent = String(soldList.length);
+      var [summary, recentRes, flashRes] = await Promise.all([
+        api('/api/stats/public'),
+        api('/api/accounts?include_sold=1&sort=sold_desc&page_size=24'),
+        api('/api/accounts?sort=newest&page_size=40')
+      ]);
+      if (el('metaAvail')) el('metaAvail').textContent = String(summary.available_count || 0);
+      if (el('metaSold')) el('metaSold').textContent = String(summary.sold_count || 0);
 
-      // TOP GIAO DICH card: real recent sold accounts if any exist, else honest empty state (NEVER fake data)
+      var soldList = (recentRes.items || []).filter(function (a) { return a.status === 'sold'; });
+      var flashDeals = (flashRes.items || []).filter(function (a) {
+        return a.status === 'available' && a.original_price_vnd && a.original_price_vnd > a.price_vnd;
+      });
+
+      // Recent Completed Sales card: real sold accounts ordered by sold_at DESC (honest naming, zero fake data)
       var topBox = el('topBuyersBody');
       if (topBox) {
         if (!soldList.length) {
           topBox.innerHTML = '<div class="topEmpty">'
-            + '<b>Chưa có giao dịch tháng này</b>'
-            + '<p>Đơn thanh toán SePay VietQR hoàn tất sẽ tự động hiển thị minh bạch tại đây (không dùng dữ liệu ảo).</p>'
+            + '<b>Chưa có giao dịch hoàn tất</b>'
+            + '<p>Các nick bán thành công qua SePay VietQR sẽ hiển thị minh bạch tại đây (không dùng dữ liệu ảo).</p>'
             + '</div>';
         } else {
-          var medals = ['🥇', '🥈', '🥉'];
-          topBox.innerHTML = soldList.slice(0, 5).map(function (a, idx) {
-            var rankMark = medals[idx] || ('#' + (idx + 1));
+          topBox.innerHTML = soldList.slice(0, 5).map(function (a) {
             return '<div class="topRow">'
-              + '<span class="topRank">' + rankMark + '</span>'
+              + '<span class="topRank">✓</span>'
               + '<div class="topInfo"><b>#' + esc(a.code) + ' • ' + esc(a.login_type) + '</b><span>' + esc(a.title) + '</span></div>'
               + '<span class="topAmt">' + vnd(a.price_vnd) + '</span></div>';
           }).join('');
@@ -748,9 +744,10 @@ const CLIENT_SCRIPT = String.raw`(function () {
       var res = await api('/api/admin/stats');
       var s = res.stats;
       body.innerHTML = '<div class="stats">'
-        + '<div class="stat"><span class="muted">Tổng doanh thu</span><b>' + vnd(s.total_revenue_vnd) + '</b></div>'
+        + '<div class="stat"><span class="muted">Tổng doanh thu (đã TT)</span><b>' + vnd(s.total_revenue_vnd) + '</b></div>'
         + '<div class="stat"><span class="muted">Doanh thu hôm nay</span><b>' + vnd(s.today_revenue_vnd) + '</b></div>'
         + '<div class="stat"><span class="muted">Đơn đã thanh toán</span><b>' + esc(s.paid_orders) + '</b></div>'
+        + '<div class="stat"><span class="muted">Đơn hoàn tiền</span><b>' + esc(s.refunded_orders || 0) + ' (' + vnd(s.refunded_vnd || 0) + ')</b></div>'
         + '<div class="stat"><span class="muted">Acc còn sẵn</span><b>' + esc(s.available_stock) + '</b></div>'
         + '<div class="stat"><span class="muted">Acc đã bán</span><b>' + esc(s.sold_stock) + '</b></div>'
         + '<div class="stat"><span class="muted">Báo lỗi đang mở</span><b>' + esc(s.open_issues) + '</b></div>'
@@ -1580,9 +1577,9 @@ footer{margin-top:auto;background:var(--surf);border-top:1px solid var(--line)}
         </div>
       </div>
 
-      <aside class="topCard" aria-label="Top giao dịch gần đây">
+      <aside class="topCard" aria-label="Giao dịch hoàn tất gần đây">
         <div class="topHead">
-          <strong>🏆 TOP GIAO DỊCH THÁNG</strong>
+          <strong>🧾 GIAO DỊCH MỚI NHẤT</strong>
           <span>Dữ liệu thật</span>
         </div>
         <div class="topList" id="topBuyersBody">
